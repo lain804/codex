@@ -46,24 +46,29 @@ fn console_mode(input: &File) -> u32 {
     mode
 }
 
+fn run_console_test(test: &str) -> String {
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            &format!("tui::windows_console_tests::{test}"),
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .output()
+        .expect("run isolated console test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    stdout.into_owned()
+}
+
 fn private_console(test: &str) -> Option<File> {
     if std::env::var_os(CHILD_ENV).is_none() {
-        let output = Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                &format!("tui::windows_console_tests::{test}"),
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .output()
-            .expect("run isolated console test");
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "stdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+        run_console_test(test);
         return None;
     }
 
@@ -162,7 +167,10 @@ struct InputConsole {
 
 impl InputConsole {
     fn new(test: &str) -> Option<Self> {
-        let input = private_console(test)?;
+        private_console(test).map(Self::attach)
+    }
+
+    fn attach(input: File) -> Self {
         // SAFETY: this isolated process owns the console until the handle is restored.
         let original = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         assert_ne!(
@@ -171,7 +179,7 @@ impl InputConsole {
         );
         let console = Self { input, original };
         super::windows_console::set_input_record_mode().unwrap();
-        Some(console)
+        console
     }
 
     fn framed(test: &str) -> Option<Self> {
@@ -232,6 +240,32 @@ impl Drop for InputConsole {
         // SAFETY: restore the original standard handle before the console file closes.
         unsafe { SetStdHandle(STD_INPUT_HANDLE, self.original) };
     }
+}
+
+#[test]
+fn framed_paste_disables_win32_reporting_when_restoring_native_input() {
+    let test = "framed_paste_disables_win32_reporting_when_restoring_native_input";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let stdout = run_console_test(test);
+        assert_eq!(stdout.matches("\x1b[?9001h").count(), 1);
+        assert!(stdout.contains("\x1b[?9001l"), "{stdout:?}");
+        return;
+    }
+
+    let input = private_console(test).unwrap();
+    let original_mode = console_mode(&input) & !ENABLE_VIRTUAL_TERMINAL_INPUT;
+    // SAFETY: this test owns the console input handle.
+    assert_ne!(
+        unsafe { SetConsoleMode(input.as_raw_handle(), original_mode) },
+        0
+    );
+    let console = InputConsole::attach(input);
+    console.inject("\x1b[?2004;1$y\x1b[?9001;1$y");
+    super::windows_console::negotiate_framed_paste();
+    assert!(super::windows_console::framed_paste_enabled());
+
+    super::windows_console::restore_input_mode().unwrap();
+    assert_eq!(console_mode(&console.input), original_mode);
 }
 
 async fn next_input(events: &mut super::TuiEventStream) -> Event {

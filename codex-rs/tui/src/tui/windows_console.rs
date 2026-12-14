@@ -24,7 +24,7 @@ pub(super) fn restored_input_mode(mode: u32, original: VirtualTerminalInput) -> 
 #[derive(Clone, Copy)]
 struct InputSession {
     original_vt: VirtualTerminalInput,
-    original_reporting: Option<Win32InputMode>,
+    reporting_to_restore: Option<Win32InputMode>,
 }
 
 #[cfg(windows)]
@@ -72,7 +72,7 @@ pub(super) fn set_input_record_mode() -> std::io::Result<()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(InputSession {
             original_vt: original,
-            original_reporting: None,
+            reporting_to_restore: None,
         });
     Ok(())
 }
@@ -103,7 +103,7 @@ pub(super) fn negotiate_framed_paste() {
 // With VT input alone Shift+Enter can arrive as a plain carriage return.
 // Enable Win32 key reports before switching the console to VT input.
 #[cfg(windows)]
-fn enable_framed_paste(original: Win32InputMode) -> std::io::Result<()> {
+fn enable_framed_paste(reported: Win32InputMode) -> std::io::Result<()> {
     use windows_sys::Win32::System::Console::SetConsoleMode;
     let mut sessions = INPUT_SESSIONS
         .lock()
@@ -114,13 +114,21 @@ fn enable_framed_paste(original: Win32InputMode) -> std::io::Result<()> {
     let Some((handle, mode)) = current_input_mode() else {
         return Ok(());
     };
+    // ConPTY can report mode 9001 from its frontend transport even when the caller uses
+    // native input records. Clear app-facing Win32 reports when returning to that caller.
+    let reporting_to_restore = match session.original_vt {
+        VirtualTerminalInput::Enabled => reported,
+        VirtualTerminalInput::Disabled => Win32InputMode::Disabled,
+    };
     set_reporting(Win32InputMode::Enabled)?;
     if unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_INPUT) } == 0 {
         let err = std::io::Error::last_os_error();
-        set_reporting(original)?;
+        set_reporting(reporting_to_restore)?;
         return Err(err);
     }
-    session.original_reporting.get_or_insert(original);
+    session
+        .reporting_to_restore
+        .get_or_insert(reporting_to_restore);
     Ok(())
 }
 
@@ -130,7 +138,7 @@ pub(crate) fn framed_paste_enabled() -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .last()
-        .is_some_and(|session| session.original_reporting.is_some())
+        .is_some_and(|session| session.reporting_to_restore.is_some())
 }
 
 #[cfg(windows)]
@@ -143,7 +151,7 @@ pub(super) fn ensure_input_mode() -> std::io::Result<()> {
     let sessions = INPUT_SESSIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let requested_mode = match sessions.last().and_then(|s| s.original_reporting) {
+    let requested_mode = match sessions.last().and_then(|s| s.reporting_to_restore) {
         Some(_) => mode | ENABLE_VIRTUAL_TERMINAL_INPUT,
         None => input_record_mode(mode),
     };
@@ -170,7 +178,7 @@ pub(super) fn restore_input_mode() -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
     }
-    if let Some(reporting) = original.original_reporting {
+    if let Some(reporting) = original.reporting_to_restore {
         set_reporting(reporting)?;
     }
     original_modes.pop();
